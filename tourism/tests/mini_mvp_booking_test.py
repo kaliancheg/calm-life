@@ -3,7 +3,12 @@ import unittest
 from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
-from app import SERVER_TIMEZONE, _mini_mvp_candidate_times, app
+from app import (
+    SERVER_TIMEZONE,
+    _mini_mvp_candidate_times,
+    _mini_mvp_parse_requested_date,
+    app,
+)
 
 
 class JsonResponse:
@@ -35,6 +40,27 @@ class MiniMvpBookingTests(unittest.TestCase):
         )
         self.assertEqual(_mini_mvp_candidate_times(date(2026, 12, 12), now), [])
 
+    def test_requested_date_parser_understands_common_russian_phrases(self):
+        today = date(2026, 12, 7)
+
+        self.assertEqual(
+            _mini_mvp_parse_requested_date('завтра в 10', today),
+            date(2026, 12, 8),
+        )
+        self.assertEqual(
+            _mini_mvp_parse_requested_date('в следующую среду', today),
+            date(2026, 12, 9),
+        )
+        self.assertEqual(
+            _mini_mvp_parse_requested_date('15 декабря', today),
+            date(2026, 12, 15),
+        )
+        self.assertEqual(
+            _mini_mvp_parse_requested_date('15.12', today),
+            date(2026, 12, 15),
+        )
+        self.assertIsNone(_mini_mvp_parse_requested_date('31.02.2026', today))
+
     @patch.dict(os.environ, {
         'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
         'MINI_MVP_SHEETS_TOKEN': 'test-token',
@@ -51,6 +77,26 @@ class MiniMvpBookingTests(unittest.TestCase):
         self.assertIn('08:00', response.get_json()['slots'])
         self.assertEqual(post.call_args.kwargs['json']['action'], 'list_bookings')
         self.assertEqual(post.call_args.kwargs['json']['token'], 'test-token')
+
+    @patch.dict(os.environ, {
+        'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
+        'MINI_MVP_SHEETS_TOKEN': 'test-token',
+    })
+    @patch('app.http_requests.post')
+    def test_text_date_is_parsed_before_checking_slots(self, post):
+        post.return_value = JsonResponse({'ok': True, 'busy_slots': []})
+
+        response = self.client.post(
+            '/api/mini-mvp/booking/slots',
+            json={'date_text': 'в следующий понедельник в 10'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            post.call_args.kwargs['json']['date'],
+            _mini_mvp_parse_requested_date('в следующий понедельник').isoformat(),
+        )
+        self.assertEqual(response.get_json()['date'], post.call_args.kwargs['json']['date'])
 
     @patch.dict(os.environ, {
         'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
@@ -138,11 +184,14 @@ class MiniMvpBookingTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn('не настроена', response.get_json()['error'])
 
-    def test_mini_mvp_page_includes_booking_form(self):
+    def test_mini_mvp_page_keeps_booking_inside_chat_input(self):
         response = self.client.get('/mini-mvp')
+        page = response.get_data(as_text=True)
 
         self.assertEqual(response.status_code, 200)
-        self.assertIn('booking-form', response.get_data(as_text=True))
+        self.assertIn('chat-form', page)
+        self.assertNotIn('booking-form', page)
+        self.assertIn('записаться на консультацию-беседу', page)
 
 
 if __name__ == '__main__':
