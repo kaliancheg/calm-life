@@ -18,6 +18,12 @@ function doPost(event) {
     if (body.action === 'create_booking') {
       return createBooking(body);
     }
+    if (body.action === 'lookup_booking') {
+      return lookupBooking(body);
+    }
+    if (body.action === 'reschedule_booking') {
+      return rescheduleBooking(body);
+    }
     return jsonResponse({ ok: false, error: 'invalid_action' });
   } catch (error) {
     console.error('Mini-MVP Sheets error: ' + error.name);
@@ -91,6 +97,89 @@ function createBooking(body) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function lookupBooking(body) {
+  const bookingId = cleanBookingId(body.booking_id);
+  const phone = normalizePhone(body.phone);
+  if (!bookingId || !phone) {
+    return jsonResponse({ ok: false, error: 'booking_not_found' });
+  }
+
+  const sheet = getBookingsSheet();
+  const rows = getBookingRows(sheet);
+  const rowIndex = findBookingIndex(rows, bookingId, phone);
+  if (rowIndex === -1) {
+    return jsonResponse({ ok: false, error: 'booking_not_found' });
+  }
+
+  const row = rows[rowIndex];
+  return jsonResponse({
+    ok: true,
+    booking_id: cleanBookingId(row[0]),
+    date: normalizeDate(row[1]),
+    time: normalizeTime(row[2])
+  });
+}
+
+function rescheduleBooking(body) {
+  const bookingId = cleanBookingId(body.booking_id);
+  const phone = normalizePhone(body.phone);
+  const date = body.date;
+  const time = body.time;
+  if (!bookingId || !phone || !isAllowedSlot(date, time)) {
+    return jsonResponse({ ok: false, error: 'invalid_booking' });
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return jsonResponse({ ok: false, error: 'busy' });
+  }
+
+  try {
+    const sheet = getBookingsSheet();
+    const rows = getBookingRows(sheet);
+    const rowIndex = findBookingIndex(rows, bookingId, phone);
+    if (rowIndex === -1) {
+      return jsonResponse({ ok: false, error: 'booking_not_found' });
+    }
+
+    const slotTaken = rows.some(function (row, index) {
+      return index !== rowIndex &&
+        normalizeDate(row[1]) === date &&
+        normalizeTime(row[2]) === time;
+    });
+    if (slotTaken) {
+      return jsonResponse({ ok: false, error: 'slot_taken' });
+    }
+
+    sheet.getRange(rowIndex + 2, 2, 1, 2).setValues([[date, time]]);
+    return jsonResponse({ ok: true, booking_id: bookingId });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function findBookingIndex(rows, bookingId, phone) {
+  return rows.findIndex(function (row) {
+    return cleanBookingId(row[0]) === bookingId &&
+      normalizePhone(row[4]) === phone;
+  });
+}
+
+function cleanBookingId(value) {
+  const bookingId = String(value || '').trim();
+  return /^\d{4,20}$/.test(bookingId) ? bookingId.replace(/^0+(?=\d)/, '') : '';
+}
+
+function normalizePhone(value) {
+  let digits = String(value || '').replace(/^'/, '').replace(/\D/g, '');
+  if (digits.length === 11 && digits.charAt(0) === '8') {
+    digits = '7' + digits.slice(1);
+  } else if (digits.length === 10) {
+    digits = '7' + digits;
+  }
+  return digits.length >= 7 && digits.length <= 15 ? digits : '';
 }
 
 function getBookingsSheet() {

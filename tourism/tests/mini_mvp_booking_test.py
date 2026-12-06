@@ -175,6 +175,101 @@ class MiniMvpBookingTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         post.assert_not_called()
 
+    @patch.dict(os.environ, {
+        'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
+        'MINI_MVP_SHEETS_TOKEN': 'test-token',
+    })
+    @patch('app.http_requests.post')
+    def test_booking_lookup_checks_phone_and_returns_current_slot(self, post):
+        post.return_value = JsonResponse({
+            'ok': True,
+            'booking_id': '1001',
+            'date': '2026-12-08',
+            'time': '15:00',
+        })
+
+        response = self.client.post('/api/mini-mvp/booking/lookup', json={
+            'booking_id': '01001',
+            'phone': ' +7 900 000-00-00 ',
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['booking_id'], '1001')
+        self.assertEqual(response.get_json()['date'], '2026-12-08')
+        self.assertEqual(post.call_args.kwargs['json']['action'], 'lookup_booking')
+        self.assertEqual(post.call_args.kwargs['json']['booking_id'], '1001')
+
+    @patch.dict(os.environ, {
+        'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
+        'MINI_MVP_SHEETS_TOKEN': 'test-token',
+    })
+    @patch('app.http_requests.post')
+    def test_missing_booking_is_reported_without_disclosing_sheet_details(self, post):
+        post.return_value = JsonResponse({'ok': False, 'error': 'booking_not_found'})
+
+        response = self.client.post('/api/mini-mvp/booking/lookup', json={
+            'booking_id': '1001',
+            'phone': '+7 900 000-00-00',
+        })
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn('не найдена', response.get_json()['error'])
+
+    @patch.dict(os.environ, {
+        'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
+        'MINI_MVP_SHEETS_TOKEN': 'test-token',
+    })
+    @patch('app.http_requests.post')
+    def test_reschedule_returns_the_confirmed_slot(self, post):
+        post.return_value = JsonResponse({'ok': True, 'booking_id': '1001'})
+        selected_date = self.future_weekday().isoformat()
+
+        response = self.client.post('/api/mini-mvp/booking/reschedule', json={
+            'booking_id': '1001',
+            'phone': '+7 900 000-00-00',
+            'date': selected_date,
+            'time': '10:00',
+            'consent': True,
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['booking_id'], '1001')
+        self.assertEqual(response.get_json()['date'], selected_date)
+        self.assertEqual(response.get_json()['time'], '10:00')
+        self.assertEqual(post.call_args.kwargs['json']['action'], 'reschedule_booking')
+
+    @patch.dict(os.environ, {
+        'MINI_MVP_SHEETS_WEB_APP_URL': 'https://script.example/exec',
+        'MINI_MVP_SHEETS_TOKEN': 'test-token',
+    })
+    @patch('app.http_requests.post')
+    def test_reschedule_requires_confirmation_and_reports_slot_conflict(self, post):
+        payload = {
+            'booking_id': '1001',
+            'phone': '+7 900 000-00-00',
+            'date': self.future_weekday().isoformat(),
+            'time': '10:00',
+            'consent': False,
+        }
+        response = self.client.post('/api/mini-mvp/booking/reschedule', json=payload)
+
+        self.assertEqual(response.status_code, 400)
+        post.assert_not_called()
+
+        payload['consent'] = True
+        post.return_value = JsonResponse({'ok': False, 'error': 'slot_taken'})
+        response = self.client.post('/api/mini-mvp/booking/reschedule', json=payload)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('заняли', response.get_json()['error'])
+        self.assertEqual(post.call_args.kwargs['json']['action'], 'reschedule_booking')
+
+        post.return_value = JsonResponse({'ok': False, 'error': 'invalid_booking'})
+        response = self.client.post('/api/mini-mvp/booking/reschedule', json=payload)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('время недоступно', response.get_json()['error'])
+
     @patch.dict(os.environ, {}, clear=True)
     def test_slots_report_unconfigured_sheets_integration(self):
         response = self.client.get(

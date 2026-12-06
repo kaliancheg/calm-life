@@ -3936,6 +3936,10 @@ def _mini_mvp_sheets_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         code = result.get('error')
         if code == 'slot_taken':
             raise MiniMvpSheetsError('slot_taken')
+        if code == 'booking_not_found':
+            raise MiniMvpSheetsError('booking_not_found')
+        if code == 'invalid_booking':
+            raise MiniMvpSheetsError('invalid_booking')
         if code == 'busy':
             raise MiniMvpSheetsError('busy')
         logger.error('Mini-MVP Google Sheets operation failed: %s', code or 'unknown')
@@ -3951,6 +3955,31 @@ def _mini_mvp_parse_date(value: Any) -> Optional[date]:
     except ValueError:
         return None
     return parsed_date if parsed_date.isoformat() == value else None
+
+
+def _mini_mvp_clean_booking_phone(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    phone = ' '.join(value.split())
+    digits_in_phone = sum(character.isdigit() for character in phone)
+    if (len(phone) > 30 or not re.fullmatch(r'\+?[\d\s().-]+', phone)
+            or not 7 <= digits_in_phone <= 15):
+        return None
+    return phone
+
+
+def _mini_mvp_parse_booking_id(value: Any) -> Optional[str]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        booking_id = str(value)
+    elif isinstance(value, str):
+        booking_id = value.strip()
+    else:
+        return None
+    if not re.fullmatch(r'\d{4,20}', booking_id):
+        return None
+    return booking_id.lstrip('0') or '0'
 
 
 def _mini_mvp_parse_requested_date(value: Any, today: Optional[date] = None) -> Optional[date]:
@@ -4120,21 +4149,16 @@ def api_mini_mvp_create_booking():
         return jsonify({'error': 'Это время недоступно. Обновите список свободных слотов.'}), 400
 
     name = body.get('name')
-    phone = body.get('phone')
+    phone = _mini_mvp_clean_booking_phone(body.get('phone'))
     comment = body.get('comment', '')
     consent = body.get('consent')
-    if not isinstance(name, str) or not isinstance(phone, str) or not isinstance(comment, str):
+    if not isinstance(name, str) or phone is None or not isinstance(comment, str):
         return jsonify({'error': 'Проверьте имя, телефон и комментарий'}), 400
 
     name = ' '.join(name.split())
-    phone = ' '.join(phone.split())
     comment = ' '.join(comment.split())
     if not 2 <= len(name) <= 120:
         return jsonify({'error': 'Имя должно содержать от 2 до 120 символов'}), 400
-    digits_in_phone = sum(character.isdigit() for character in phone)
-    if (len(phone) > 30 or not re.fullmatch(r'\+?[\d\s().-]+', phone)
-            or not 7 <= digits_in_phone <= 15):
-        return jsonify({'error': 'Укажите корректный номер телефона'}), 400
     if len(comment) > 1000:
         return jsonify({'error': 'Комментарий не должен превышать 1000 символов'}), 400
     if consent is not True:
@@ -4154,6 +4178,8 @@ def api_mini_mvp_create_booking():
             return jsonify({'error': 'Запись временно не настроена'}), 503
         if exc.code == 'slot_taken':
             return jsonify({'error': 'Это время только что заняли. Выберите другой свободный слот.'}), 409
+        if exc.code == 'invalid_booking':
+            return jsonify({'error': 'Выбранное время недоступно. Выберите другое.'}), 400
         if exc.code == 'busy':
             return jsonify({'error': 'Не удалось забронировать время. Попробуйте ещё раз.'}), 503
         return jsonify({'error': 'Не удалось сохранить запись. Попробуйте позже.'}), 502
@@ -4166,6 +4192,100 @@ def api_mini_mvp_create_booking():
     return jsonify({
         'ok': True,
         'booking_id': str(booking_id),
+        'date': selected_date.isoformat(),
+        'time': selected_time,
+    })
+
+
+@app.route('/api/mini-mvp/booking/lookup', methods=['POST'])
+def api_mini_mvp_lookup_booking():
+    """Проверяет ID и телефон и возвращает дату/время существующей записи."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'Некорректный формат данных'}), 400
+
+    booking_id = _mini_mvp_parse_booking_id(body.get('booking_id'))
+    phone = _mini_mvp_clean_booking_phone(body.get('phone'))
+    if booking_id is None or phone is None:
+        return jsonify({'error': 'Проверьте номер записи и телефон'}), 400
+
+    try:
+        result = _mini_mvp_sheets_request({
+            'action': 'lookup_booking',
+            'booking_id': booking_id,
+            'phone': phone,
+        })
+    except MiniMvpSheetsError as exc:
+        if exc.code == 'not_configured':
+            return jsonify({'error': 'Перенос записи временно не настроен'}), 503
+        if exc.code == 'booking_not_found':
+            return jsonify({'error': 'Запись не найдена. Проверьте ее номер и телефон.'}), 404
+        return jsonify({'error': 'Не удалось проверить запись. Попробуйте позже.'}), 502
+
+    current_date = _mini_mvp_parse_date(result.get('date'))
+    current_time = result.get('time')
+    if current_date is None or not isinstance(current_time, str) or current_time not in {
+        f'{hour:02d}:00' for hour in MINI_MVP_BOOKING_HOURS
+    }:
+        logger.error('Mini-MVP Google Sheets returned invalid booking details')
+        return jsonify({'error': 'Не удалось прочитать данные записи'}), 502
+
+    return jsonify({
+        'ok': True,
+        'booking_id': booking_id,
+        'date': current_date.isoformat(),
+        'time': current_time,
+    })
+
+
+@app.route('/api/mini-mvp/booking/reschedule', methods=['POST'])
+def api_mini_mvp_reschedule_booking():
+    """Переносит существующую запись после проверки телефона и согласия."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'Некорректный формат данных'}), 400
+
+    booking_id = _mini_mvp_parse_booking_id(body.get('booking_id'))
+    phone = _mini_mvp_clean_booking_phone(body.get('phone'))
+    selected_date = _mini_mvp_parse_date(body.get('date'))
+    selected_time = body.get('time')
+    if booking_id is None or phone is None:
+        return jsonify({'error': 'Проверьте номер записи и телефон'}), 400
+    if selected_date is None:
+        return jsonify({'error': 'Выберите корректную дату'}), 400
+    if not isinstance(selected_time, str) or selected_time not in _mini_mvp_candidate_times(selected_date):
+        return jsonify({'error': 'Это время недоступно. Выберите другой свободный слот.'}), 400
+    if body.get('consent') is not True:
+        return jsonify({'error': 'Для переноса необходимо подтверждение'}), 400
+
+    try:
+        result = _mini_mvp_sheets_request({
+            'action': 'reschedule_booking',
+            'booking_id': booking_id,
+            'phone': phone,
+            'date': selected_date.isoformat(),
+            'time': selected_time,
+        })
+    except MiniMvpSheetsError as exc:
+        if exc.code == 'not_configured':
+            return jsonify({'error': 'Перенос записи временно не настроен'}), 503
+        if exc.code == 'booking_not_found':
+            return jsonify({'error': 'Запись не найдена. Проверьте ее номер и телефон.'}), 404
+        if exc.code == 'slot_taken':
+            return jsonify({'error': 'Это время только что заняли. Выберите другое.'}), 409
+        if exc.code == 'invalid_booking':
+            return jsonify({'error': 'Выбранное время недоступно. Выберите другое.'}), 400
+        if exc.code == 'busy':
+            return jsonify({'error': 'Не удалось перенести запись. Попробуйте еще раз.'}), 503
+        return jsonify({'error': 'Не удалось изменить запись. Попробуйте позже.'}), 502
+
+    if str(result.get('booking_id')) != booking_id:
+        logger.error('Mini-MVP Google Sheets returned a mismatched booking ID')
+        return jsonify({'error': 'Не удалось подтвердить перенос'}), 502
+
+    return jsonify({
+        'ok': True,
+        'booking_id': booking_id,
         'date': selected_date.isoformat(),
         'time': selected_time,
     })

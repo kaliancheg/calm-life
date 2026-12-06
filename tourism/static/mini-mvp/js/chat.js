@@ -8,6 +8,8 @@
   const conversation = [];
   const maxHistory = 12;
   let bookingState = null;
+  let rescheduleState = null;
+  let lastBooking = null;
 
 
   function addMessage(text, role) {
@@ -35,8 +37,22 @@
     return /запис|(?:хочу|можно|нужно).{0,24}(?:при[её]м|консультац)|(?:^|\s)на\s+при[её]м/i.test(text);
   }
 
+  function isRescheduleIntent(text) {
+    return /(?:перенести|перенос|изменить|поменять|сменить).{0,40}(?:запис|при[её]м|дат|врем|на\s+\d)|(?:запис|при[её]м|дат|врем).{0,40}(?:перенести|перенос|изменить|поменять|сменить)/i.test(text);
+  }
+
+  function isCancelBookingRequest(text) {
+    return /(?:отменить|отмена|аннулировать).{0,30}(?:запис|при[её]м)|(?:запис|при[её]м).{0,30}(?:отменить|отмена|аннулировать)/i.test(text);
+  }
+
   function isCancellation(text) {
     return /^(?:отмена|отменить|отмените|не надо|не нужно|стоп|cancel|передумал(?:а)?)$/i.test(text.trim());
+  }
+
+  function extractBookingId(text, allowBare) {
+    let match = text.match(/(?:№|номер(?: записи)?|id\s*[:#]?)\s*(\d{4,20})/i);
+    if (!match && allowBare) match = text.match(/^\s*(\d{4,20})\s*$/);
+    return match ? match[1] : '';
   }
 
   function extractName(text) {
@@ -60,11 +76,37 @@
     let match = text.match(/(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/);
     if (match) return String(Number(match[1])).padStart(2, '0') + ':' + match[2];
 
-    match = text.match(/(?:^|\s)в\s*([01]?\d|2[0-3])\s*(?:ч(?:ас(?:а|ов)?)?)?(?=$|\s|[,.;!?])/i);
+    match = text.match(/(?:^|\s)(?:в|на)\s*([01]?\d|2[0-3])\s*(?:ч(?:ас(?:а|ов)?)?)?(?=$|\s|[,.;!?])/i);
     if (!match) {
       match = text.match(/^\s*([01]?\d|2[0-3])\s*(?:ч(?:ас(?:а|ов)?)?)?\s*$/i);
     }
     return match ? String(Number(match[1])).padStart(2, '0') + ':00' : '';
+  }
+
+  function parseRescheduleTime(text) {
+    const candidates = [];
+    const colonTimePattern = /(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/g;
+    const spokenTimePattern = /(?:^|\s)(?:в|на)\s*([01]?\d|2[0-3])\s*(?:ч(?:ас(?:а|ов)?)?)?(?=$|\s|[,.;!?])/gi;
+    let match;
+
+    while ((match = colonTimePattern.exec(text)) !== null) {
+      candidates.push({
+        index: match.index,
+        time: String(Number(match[1])).padStart(2, '0') + ':' + match[2],
+      });
+    }
+    while ((match = spokenTimePattern.exec(text)) !== null) {
+      candidates.push({
+        index: match.index,
+        time: String(Number(match[1])).padStart(2, '0') + ':00',
+      });
+    }
+
+    if (!candidates.length) return parseTime(text);
+    candidates.sort(function (left, right) {
+      return left.index - right.index;
+    });
+    return candidates[candidates.length - 1].time;
   }
 
   function isSkippedComment(text) {
@@ -185,12 +227,248 @@
       throw new Error(data.error || 'Не удалось подтвердить запись. Попробуйте ещё раз.');
     }
 
+    lastBooking = {
+      booking_id: String(data.booking_id),
+      date: data.date,
+      time: data.time,
+      phone: bookingState.phone,
+    };
     addMessage(
       'Запись №' + data.booking_id + ' подтверждена на ' + formatDate(data.date) + ' в ' + data.time +
         '. Специалист свяжется с вами по организационным деталям.',
       'assistant'
     );
     bookingState = null;
+  }
+
+  async function lookupBooking() {
+    const response = await fetch('/api/mini-mvp/booking/lookup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        booking_id: rescheduleState.bookingId,
+        phone: rescheduleState.phone,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || data.ok !== true) {
+      if (response.status === 404) {
+        rescheduleState = null;
+        addMessage('Не удалось найти запись с таким номером и телефоном. Проверьте данные и начните перенос заново.', 'assistant');
+        return;
+      }
+      throw new Error(data.error || 'Не удалось проверить запись. Попробуйте позже.');
+    }
+
+    rescheduleState.originalDate = data.date;
+    rescheduleState.originalTime = data.time;
+    const pendingText = rescheduleState.pendingText;
+    rescheduleState.pendingText = '';
+    addMessage(
+      'Нашёл запись №' + data.booking_id + ': ' + formatDate(data.date) + ' в ' + data.time + '.',
+      'assistant'
+    );
+    if (pendingText) {
+      await handleRescheduleTarget(pendingText);
+    } else {
+      rescheduleState.step = 'target';
+      addMessage('Напишите новую дату и/или время, например «завтра в 16:00».', 'assistant');
+    }
+  }
+
+  async function startRescheduling(text) {
+    const mentionedId = extractBookingId(text, false);
+    if (lastBooking && (!mentionedId || mentionedId === lastBooking.booking_id)) {
+      rescheduleState = {
+        step: 'target',
+        bookingId: lastBooking.booking_id,
+        phone: lastBooking.phone,
+        originalDate: lastBooking.date,
+        originalTime: lastBooking.time,
+        targetDate: '',
+        slots: [],
+        time: '',
+      };
+      addMessage(
+        'В этом чате последняя запись №' + lastBooking.booking_id + ' назначена на ' +
+          formatDate(lastBooking.date) + ' в ' + lastBooking.time + '. Если хотите перенести другую запись, укажите её номер.',
+        'assistant'
+      );
+      await handleRescheduleTarget(text);
+      return;
+    }
+
+    rescheduleState = {
+      step: mentionedId ? 'phone' : 'booking_id',
+      bookingId: mentionedId,
+      phone: '',
+      originalDate: '',
+      originalTime: '',
+      targetDate: '',
+      slots: [],
+      time: '',
+      pendingText: text,
+    };
+    addMessage(
+      mentionedId
+        ? 'Напишите телефон, который указывали при записи, чтобы я нашёл запись №' + mentionedId + '.'
+        : 'Чтобы найти запись, напишите её номер из подтверждения. Если открыли новый чат, дополнительно попрошу телефон, указанный при записи.',
+      'assistant'
+    );
+  }
+
+  async function handleRescheduleTarget(text) {
+    let result = await loadSlotsForText(text);
+    if (result.invalid) {
+      result = await loadSlotsForDate(rescheduleState.targetDate || rescheduleState.originalDate);
+    }
+    if (result.date === rescheduleState.originalDate &&
+        result.slots.indexOf(rescheduleState.originalTime) === -1) {
+      result.slots.push(rescheduleState.originalTime);
+      result.slots.sort();
+    }
+
+    rescheduleState.targetDate = result.date;
+    rescheduleState.slots = result.slots;
+    if (!result.slots.length) {
+      rescheduleState.step = 'target';
+      addMessage('На ' + formatDate(result.date) + ' нет свободных слотов. Напишите другую дату.', 'assistant');
+      return;
+    }
+
+    const requestedTime = parseRescheduleTime(text);
+    if (requestedTime && result.slots.indexOf(requestedTime) !== -1) {
+      if (result.date === rescheduleState.originalDate && requestedTime === rescheduleState.originalTime) {
+        rescheduleState.step = 'target';
+        addMessage('Запись уже назначена на эту дату и время. Напишите новый вариант, если хотите изменить запись.', 'assistant');
+        return;
+      }
+      rescheduleState.time = requestedTime;
+      showRescheduleSummary();
+      return;
+    }
+
+    rescheduleState.step = 'target_time';
+    addMessage(
+      'На ' + formatDate(result.date) + ' свободны: ' + availableTimesText(result.slots) +
+        '. Напишите удобное время. Чтобы сменить дату, укажите её текстом.',
+      'assistant'
+    );
+  }
+
+  function showRescheduleSummary() {
+    rescheduleState.step = 'confirmation';
+    addMessage(
+      'Перенести запись №' + rescheduleState.bookingId + ' с ' +
+        formatDate(rescheduleState.originalDate) + ' в ' + rescheduleState.originalTime +
+        ' на ' + formatDate(rescheduleState.targetDate) + ' в ' + rescheduleState.time +
+        '? Чтобы подтвердить изменение, ответьте «Подтверждаю». Исходная запись останется без изменений, если вы откажетесь.',
+      'assistant'
+    );
+  }
+
+  async function saveRescheduledBooking() {
+    const response = await fetch('/api/mini-mvp/booking/reschedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        booking_id: rescheduleState.bookingId,
+        phone: rescheduleState.phone,
+        date: rescheduleState.targetDate,
+        time: rescheduleState.time,
+        consent: true,
+      }),
+    });
+    const data = await response.json();
+
+    if (response.status === 409 ||
+        (response.status === 400 && /время недоступно/i.test(data.error || ''))) {
+      const refreshed = await loadSlotsForDate(rescheduleState.targetDate);
+      rescheduleState.slots = refreshed.slots;
+      if (rescheduleState.targetDate === rescheduleState.originalDate &&
+          rescheduleState.slots.indexOf(rescheduleState.originalTime) === -1) {
+        rescheduleState.slots.push(rescheduleState.originalTime);
+        rescheduleState.slots.sort();
+      }
+      rescheduleState.time = '';
+      rescheduleState.step = rescheduleState.slots.length ? 'target_time' : 'target';
+      addMessage(
+        'Это время только что заняли. ' +
+          (rescheduleState.slots.length
+            ? 'На ' + formatDate(rescheduleState.targetDate) + ' доступны: ' + availableTimesText(rescheduleState.slots) + '. Выберите другое время.'
+            : 'На эту дату больше нет свободных слотов. Напишите другую дату.') +
+          ' Исходная запись не изменена.',
+        'assistant'
+      );
+      return;
+    }
+    if (response.status === 404) {
+      rescheduleState = null;
+      addMessage('Не удалось найти запись с таким номером и телефоном. Перенос не выполнен.', 'assistant');
+      return;
+    }
+    if (!response.ok || data.ok !== true) {
+      throw new Error(data.error || 'Не удалось перенести запись. Попробуйте ещё раз.');
+    }
+
+    if (lastBooking && lastBooking.booking_id === rescheduleState.bookingId) {
+      lastBooking.date = data.date;
+      lastBooking.time = data.time;
+    }
+    addMessage(
+      'Запись №' + data.booking_id + ' перенесена на ' + formatDate(data.date) + ' в ' + data.time + '.',
+      'assistant'
+    );
+    rescheduleState = null;
+  }
+
+  async function handleRescheduleTurn(text) {
+    if (isCancellation(text)) {
+      rescheduleState = null;
+      addMessage('Хорошо, перенос отменён. Исходная запись не изменена.', 'assistant');
+      return;
+    }
+
+    if (rescheduleState.step === 'booking_id') {
+      const bookingId = extractBookingId(text, true);
+      if (!bookingId) {
+        addMessage('Напишите номер записи из сообщения с подтверждением.', 'assistant');
+        return;
+      }
+      rescheduleState.bookingId = bookingId;
+      rescheduleState.step = 'phone';
+      addMessage('Теперь напишите телефон, который указывали при записи.', 'assistant');
+      return;
+    }
+
+    if (rescheduleState.step === 'phone') {
+      const phone = extractPhone(text, true);
+      if (!phone) {
+        addMessage('Не получилось распознать телефон. Напишите номер, например +7 900 000-00-00.', 'assistant');
+        return;
+      }
+      rescheduleState.phone = phone;
+      await lookupBooking();
+      return;
+    }
+
+    if (rescheduleState.step === 'target' || rescheduleState.step === 'target_time') {
+      await handleRescheduleTarget(text);
+      return;
+    }
+
+    if (rescheduleState.step === 'confirmation') {
+      if (/^(нет|не подтверждаю|изменить|исправить)$/i.test(text.trim())) {
+        rescheduleState = null;
+        addMessage('Хорошо, перенос не выполнен. Исходная запись сохранена.', 'assistant');
+        return;
+      }
+      if (!/^(да|подтверждаю|подтвердить|согласен|согласна|верно|ок(?:ей)?|хорошо)(?:[\s,.!]|$)/i.test(text.trim())) {
+        addMessage('Чтобы перенести запись, ответьте «Подтверждаю» или напишите «Отмена».', 'assistant');
+        return;
+      }
+      await saveRescheduledBooking();
+    }
   }
 
   async function handleBookingTurn(text) {
@@ -351,13 +629,20 @@
     input.value = '';
     input.disabled = true;
     sendButton.disabled = true;
-    sendButton.querySelector('span:first-child').textContent = bookingState || isBookingIntent(content)
+    sendButton.querySelector('span:first-child').textContent =
+      bookingState || rescheduleState || isBookingIntent(content) || isRescheduleIntent(content)
       ? 'Уточняю…'
       : 'Отвечаю…';
 
     try {
-      if (bookingState) {
+      if (rescheduleState) {
+        await handleRescheduleTurn(content);
+      } else if (bookingState) {
         await handleBookingTurn(content);
+      } else if (isRescheduleIntent(content)) {
+        await startRescheduling(content);
+      } else if (isCancelBookingRequest(content)) {
+        addMessage('Отмена записи через чат пока не поддерживается. Перенос записи можно начать фразой «хочу перенести запись».', 'assistant');
       } else if (isBookingIntent(content)) {
         bookingState = {
           step: 'date',

@@ -18,6 +18,14 @@ const sheet = {
           return cells.slice(column - 1, column - 1 + columnCount);
         });
       },
+      setValues(values) {
+        values.forEach(function (value, rowOffset) {
+          const target = rows[row - 1 + rowOffset];
+          value.forEach(function (cell, columnOffset) {
+            target[column - 1 + columnOffset] = cell;
+          });
+        });
+      },
     };
   },
   appendRow(row) {
@@ -117,5 +125,53 @@ assert.equal(rows.length, 2);
 
 const unauthorized = post({ ...validBooking, token: 'incorrect' });
 assert.equal(unauthorized.error, 'unauthorized');
+
+const lookup = post({
+  token: 'unit-test-token',
+  action: 'lookup_booking',
+  booking_id: '1001',
+  phone: '8 (900) 000-00-00',
+});
+assert.equal(lookup.ok, true);
+assert.equal(lookup.booking_id, '1001');
+assert.equal(lookup.date, '2026-12-07');
+assert.equal(lookup.time, '10:00');
+
+const notFound = post({
+  token: 'unit-test-token',
+  action: 'lookup_booking',
+  booking_id: '1001',
+  phone: '+7 900 000-00-01',
+});
+assert.equal(notFound.error, 'booking_not_found');
+
+const moved = post({
+  token: 'unit-test-token',
+  action: 'reschedule_booking',
+  booking_id: '1001',
+  phone: '+7 900 000-00-00',
+  date: '2026-12-08',
+  time: '16:00',
+});
+assert.equal(moved.ok, true);
+assert.equal(rows[1][0], 1001);
+assert.equal(rows[1][1], '2026-12-08');
+assert.equal(rows[1][2], '16:00');
+assert.equal(rows[1][3], 'Анна Смирнова');
+assert.equal(rows[1][4], "'+7 900 000-00-00");
+assert.equal(rows[1][5], 'Первичная консультация');
+
+rows.push([1002, '2026-12-09', '10:00', 'Борис Петров', "'+7 900 111-11-11", '']);
+const conflictingMove = post({
+  token: 'unit-test-token',
+  action: 'reschedule_booking',
+  booking_id: '1001',
+  phone: '+7 900 000-00-00',
+  date: '2026-12-09',
+  time: '10:00',
+});
+assert.equal(conflictingMove.error, 'slot_taken');
+assert.equal(rows[1][1], '2026-12-08');
+assert.equal(rows[1][2], '16:00');
 
 console.log('Apps Script booking tests passed');
