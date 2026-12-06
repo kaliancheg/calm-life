@@ -79,7 +79,7 @@
           <div class="ay-eyebrow">БЕРЕЖНЫЙ ПОДХОД</div>
           <h2>Начните с простого разговора</h2>
           <p>Расскажите AI-помощнику, что вам интересно. Можно спросить об аюрведических практиках или обсудить желаемые адрес, дату и время консультации.</p>
-          <p>Помощник расскажет о возможности обратиться к специалисту. Он не проверяет расписание и не подтверждает конкретное время — детали встречи нужно будет согласовать отдельно.</p>
+          <p>Можно выбрать свободный час для консультации-беседы в Краснодаре. После подтверждения специалист свяжется отдельно по организационным деталям.</p>
           <a class="ay-text-link" href="#chat">Перейти к диалогу <span aria-hidden="true">→</span></a>
         </div>
       </div>
@@ -90,7 +90,7 @@
         <div class="ay-section-heading">
           <div class="ay-eyebrow">ВАШ ДИАЛОГ</div>
           <h2>С чего начнём?</h2>
-          <p>Задайте вопрос об аюрведических практиках или расскажите, когда и где вам было бы удобно встретиться со специалистом.</p>
+          <p>Задайте вопрос об аюрведических практиках или выберите свободное время консультации-беседы в Краснодаре.</p>
         </div>
         <div class="ay-chat" aria-label="Чат с AI-помощником">
           <div class="ay-chat-top">
@@ -102,9 +102,42 @@
           </div>
           <div class="ay-chat-messages" id="chat-messages" role="log" aria-live="polite" aria-relevant="additions">
             <div class="ay-message ay-message-assistant">
-              <p>Здравствуйте! Я помогу сориентироваться в аюрведических практиках и расскажу, как обсудить консультацию со специалистом. Что вас интересует?</p>
+              <p>Здравствуйте! Я помогу сориентироваться в аюрведических практиках. Если захотите записаться на консультацию-беседу в Краснодаре, нажмите «Записаться на консультацию».</p>
             </div>
           </div>
+          <button type="button" class="ay-booking-open" id="booking-open">Записаться на консультацию</button>
+          <section class="ay-booking" id="booking-panel" aria-label="Запись на консультацию" hidden>
+            <h3>Выберите удобное время</h3>
+            <p class="ay-booking-intro">Консультация длится 60 минут. Принимаем по будням с 08:00 до 17:00, перерыв 12:00–13:00.</p>
+            <form id="booking-form">
+              <div class="ay-booking-fields">
+                <label for="booking-date">Дата
+                  <input id="booking-date" name="date" type="date" required>
+                </label>
+                <label for="booking-time">Свободное время
+                  <select id="booking-time" name="time" required disabled>
+                    <option value="">Сначала выберите дату</option>
+                  </select>
+                </label>
+                <label for="booking-name">Имя
+                  <input id="booking-name" name="name" type="text" autocomplete="name" maxlength="120" required>
+                </label>
+                <label for="booking-phone">Телефон
+                  <input id="booking-phone" name="phone" type="tel" autocomplete="tel" maxlength="30" placeholder="+7 900 000-00-00" required>
+                </label>
+              </div>
+              <label class="ay-booking-comment" for="booking-comment">Кратко опишите тему консультации (необязательно)
+                <textarea id="booking-comment" name="comment" rows="2" maxlength="1000"></textarea>
+              </label>
+              <p class="ay-booking-privacy">Для записи в таблицу будут переданы имя, телефон, дата, время и указанный комментарий. Не указывайте лишние личные или медицинские сведения.</p>
+              <label class="ay-booking-consent" for="booking-consent">
+                <input id="booking-consent" name="consent" type="checkbox" required>
+                <span>Согласен(на) на передачу и обработку указанных данных для организации консультации.</span>
+              </label>
+              <p class="ay-booking-status" id="booking-status" role="status" aria-live="polite"></p>
+              <button class="ay-booking-submit" id="booking-submit" type="submit" disabled>Подтвердить запись</button>
+            </form>
+          </section>
           <form class="ay-chat-form" id="chat-form">
             <label class="ay-sr-only" for="chat-input">Ваше сообщение</label>
             <textarea id="chat-input" name="message" rows="1" maxlength="2000" placeholder="Напишите сообщение..." required></textarea>
@@ -112,7 +145,7 @@
               <span>Отправить</span><span aria-hidden="true">↗</span>
             </button>
           </form>
-          <p class="ay-chat-footnote">Сообщения не сохраняются после закрытия этой страницы. Диалог не заменяет консультацию медицинского специалиста.</p>
+          <p class="ay-chat-footnote">Текст обычного диалога не сохраняется после закрытия страницы. Данные подтверждённой записи сохраняются в таблице для организации консультации. Диалог не заменяет консультацию медицинского специалиста.</p>
         </div>
       </div>
     </section>
